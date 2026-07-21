@@ -1,7 +1,5 @@
-import os
 import sys
-from google import genai
-from google.genai import types
+import ollama
 from pydantic import BaseModel, Field
 
 # 1コマ分のデータを定義するPydanticモデル
@@ -17,14 +15,7 @@ class BabyAvengersComic(BaseModel):
     panels: list[ComicPanel] = Field(description="Exactly 4 sequential panels representing the story")
 
 def generate_comic_story(diary_input: str) -> BabyAvengersComic:
-    """Gemini APIを呼び出し、入力された日記をアメコミ風4コマのJSONデータに変換する"""
-    
-    # 環境変数 GEMINI_API_KEY から自動的にキーが読み込まれます
-    try:
-        client = genai.Client()
-    except Exception as e:
-        print(f"【エラー】Gemini Clientの初期化に失敗しました。APIキーが設定されているか確認してください。: {e}")
-        sys.exit(1)
+    """Ollamaを呼び出し、入力された日記をアメコミ風4コマのJSONデータに変換する"""
 
     system_instruction = """
     You are a professional American comic book (Marvel/MCU style) and Star Wars epic writer.
@@ -34,24 +25,35 @@ def generate_comic_story(diary_input: str) -> BabyAvengersComic:
 
     prompt = f"Transform this baby episode into a 4-panel comic story:\n{diary_input}"
 
-    print("Gemini APIを呼び出し中...")
-    response = client.models.generate_content(
-        model='gemini-2.0-flash',
-        contents=prompt,
-        config=types.GenerateContentConfig(
-            system_instruction=system_instruction,
-            response_mime_type="application/json",  # JSON形式で返却を要求
-            response_schema=BabyAvengersComic,       # Pydanticの構造を強制
-            temperature=0.7,
-        ),
-    )
-    return response.parsed
+    print("ローカルAI (Ollama) を呼び出し中...")
+    try:
+        # format に Pydantic モデルの schema を渡すことで構造化出力に対応します
+        response = ollama.chat(
+            model='gemma4:e2b',  # 入れているモデル名（llama3.2 等）に変更可能
+            messages=[
+                {'role': 'system', 'content': system_instruction},
+                {'role': 'user', 'content': prompt}
+            ],
+            format=BabyAvengersComic.model_json_schema(),
+            options={
+                'temperature': 0.7,
+            }
+        )
+        
+        # Pydanticモデルにバリデーション＆パース
+        json_string = response['message']['content']
+        comic_result = BabyAvengersComic.model_validate_json(json_string)
+        return comic_result
+
+    except Exception as e:
+        print(f"【エラー】Ollamaの呼び出しに失敗しました。Ollamaアプリが起動しているか確認してください。: {e}")
+        sys.exit(1)
 
 if __name__ == "__main__":
     # テスト用の育児ログ
     sample_input = "スプーンを使って上手に離乳食を食べようとしたが、勢い余って人参のペーストが壁とパパの顔にクリティカルヒットした。本人は満足そうに笑っている。"
     
-    print("--- Baby Avengers AI Agent 起動 ---")
+    print("--- Baby Avengers AI Agent 起動 (Ollama Mode) ---")
     print(f"入力ログ: {sample_input}\n")
     
     # 実行

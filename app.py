@@ -1,22 +1,18 @@
-import streamlit as st
-import ollama
-from pydantic import BaseModel, Field
-from PIL import Image
+import os
 import io
 import json
 import zipfile
 from typing import List, Optional
 
+import streamlit as st
+from PIL import Image
+from pydantic import BaseModel, Field
+from google import genai
+from google.genai import types
+
 # 画像生成モジュールのインポート
 from image_generator import generate_single_panel_image
 
-
-# --- Pydantic データモデル定義 ---
-
-class VocabularyItem(BaseModel):
-    word: str = Field(description="英語の単語または熟語。")
-    meaning: str = Field(description="日本語の意味。")
-    note: Optional[str] = Field(default=None, description="TOEICでの補足知識や関連表現（例: 『Part 7頻出』など）。")
 
 # --- Pydantic データモデル定義 ---
 
@@ -26,9 +22,8 @@ class ComicPanel(BaseModel):
     narration_ja: str = Field(description="ナレーションの日本語訳。")
     dialogue: str = Field(description="登場人物の英語台詞または擬音語。")
     dialogue_ja: str = Field(description="台詞の日本語訳。")
-    # ネストを解除し、文字列のリストに変更（"単語: 日本語の意味" の形式で受け取る）
     key_vocabulary: List[str] = Field(
-        description="このコマの重要な英語単語や熟語（1〜3個）。形式は『英語単語: 日本語の意味 (TOEIC補足)』とすること。例: ['critical hit: クリティカルヒット', 'conquer: 克服する']"
+        description="このコマの重要な英語単語や熟語（1〜3個）。形式は『英語単語: 日本語の意味 (TOEIC補足)』とすること。"
     )
     image_description_prompt: str = Field(description="アメコミスタイルの詳細な英語イラスト描画プロンプト。")
 
@@ -36,6 +31,7 @@ class BabyAvengersComic(BaseModel):
     title: str = Field(description="映画（MCU/Star Wars）のタイトルのような英語タイトル。")
     title_ja: str = Field(description="タイトルの日本語訳。")
     panels: List[ComicPanel] = Field(description="正確に4コマ分のシーケンスデータ。")
+
 
 # --- TOEICレベル定義辞書 ---
 
@@ -59,11 +55,16 @@ ENGLISH_LEVELS = {
 }
 
 
-# --- Ollama コアロジック（ストーリー作成）---
+# --- Gemini コアロジック（ストーリー作成）---
 
-def generate_comic_with_ollama(diary_input: str, english_level_key: str) -> BabyAvengersComic:
+def generate_comic_with_gemini(diary_input: str, english_level_key: str) -> BabyAvengersComic:
     level_info = ENGLISH_LEVELS[english_level_key]
     
+    project_id = os.getenv("GCP_PROJECT", "baby-avengers")
+    location = os.getenv("GCP_LOCATION", "asia-northeast1")
+    
+    client = genai.Client(vertexai=True, project=project_id, location=location)
+
     system_instruction = f"""
     You are a legendary Marvel / Star Wars comic book writer and creative director, as well as an expert English language instructor preparing students for TOEIC.
     Your mission is to transform everyday baby milestones into an EPIC 4-panel superhero or space-opera comic strip.
@@ -75,10 +76,9 @@ def generate_comic_with_ollama(diary_input: str, english_level_key: str) -> Baby
     Adjust sentence length, syntax, and vocabulary difficulty in narration and dialogue to match this target level.
     
     [KEY VOCABULARY RULE]
-    For each panel, you MUST extract 1 to 3 key words or idioms used in the narration or dialogue into the `key_vocabulary` array.
+    For each panel, extract 1 to 3 key words or idioms used in the narration or dialogue into the `key_vocabulary` array.
     Format each item strictly as "word/idiom: Japanese meaning (TOEIC note)".
     Example: ["critical hit: クリティカルヒット", "conquer: 克服する (TOEIC頻出)"]
-    DO NOT leave key_vocabulary empty.
     """
 
     user_prompt = f"""Transform this Japanese baby diary log into a 4-panel epic comic story with Japanese translations and key vocabulary list.
@@ -88,18 +88,19 @@ Diary Log:
 
 Remember to stick to the English proficiency requirement: {english_level_key} ({level_info['description']})"""
 
-    response = ollama.chat(
-        model='gemma4:e2b',  # ※お使いのモデル名に合わせます
-        messages=[
-            {'role': 'system', 'content': system_instruction},
-            {'role': 'user', 'content': user_prompt}
-        ],
-        format=BabyAvengersComic.model_json_schema(),
-        options={'temperature': 0.7}
+    response = client.models.generate_content(
+        model='gemini-2.5-flash',
+        contents=user_prompt,
+        config=types.GenerateContentConfig(
+            system_instruction=system_instruction,
+            response_mime_type="application/json",
+            response_schema=BabyAvengersComic,
+            temperature=0.7,
+        ),
     )
 
-    json_string = response['message']['content']
-    return BabyAvengersComic.model_validate_json(json_string)
+    return BabyAvengersComic.model_validate_json(response.text)
+
 
 # --- 補助関数: 画像一括ZIP作成 ---
 
@@ -185,7 +186,7 @@ st.sidebar.header("⚙️ 設定")
 selected_level = st.sidebar.selectbox(
     "🎯 英語難易度 (TOEIC目安)",
     options=list(ENGLISH_LEVELS.keys()),
-    index=1  # デフォルト：中級 (TOEIC 600レベル)
+    index=1
 )
 st.sidebar.caption(f"💡 **説明:** {ENGLISH_LEVELS[selected_level]['description']}")
 
@@ -203,14 +204,13 @@ if 'panel_images' not in st.session_state:
 
 # 生成処理
 if submit_button and user_input:
-    # 状態のリセット
     st.session_state['comic_story'] = None
     st.session_state['panel_images'] = {}
 
-    # 1. Ollama でストーリー（テキスト）を生成
-    with st.spinner(f"1/2: ローカルAI (Ollama) が [{selected_level}] レベルでストーリーを執筆中..."):
+    # 1. Gemini でストーリー（テキスト）を生成
+    with st.spinner(f"1/2: Vertex AI (Gemini 2.5 Flash) が [{selected_level}] レベルでストーリーを執筆中..."):
         try:
-            comic = generate_comic_with_ollama(user_input, selected_level)
+            comic = generate_comic_with_gemini(user_input, selected_level)
             st.session_state['comic_story'] = comic
         except Exception as e:
             st.error(f"ストーリー生成エラー: {e}")
@@ -242,7 +242,6 @@ if st.session_state['comic_story']:
             st.markdown('<div class="panel-card">', unsafe_allow_html=True)
             st.markdown(f'<div class="narration-box">📖 PANEL {panel.panel_number}: {panel.narration}</div>', unsafe_allow_html=True)
             
-            # 画像の表示
             p_num = panel.panel_number
             if p_num in images_dict and images_dict[p_num]:
                 img = Image.open(io.BytesIO(images_dict[p_num]))
@@ -250,14 +249,11 @@ if st.session_state['comic_story']:
             else:
                 st.warning(f"⚠️ Panel {p_num} の画像生成に失敗しました")
 
-            # 💬 台詞の表示
             st.markdown(f'<div class="dialogue-box">💬 "{panel.dialogue}"</div>', unsafe_allow_html=True)
             
-            # 🔑 キー語彙・熟語セクション（修正版表示ロジック）
             if panel.key_vocabulary:
                 st.markdown('<div class="vocab-box"><b>🔑 Key Vocabulary & Idioms:</b>', unsafe_allow_html=True)
                 for item in panel.key_vocabulary:
-                    # ":" や "：" で単語と意味を分解して綺麗に描画
                     if ":" in item or "：" in item:
                         delimiter = ":" if ":" in item else "："
                         parts = item.split(delimiter, 1)
@@ -269,12 +265,10 @@ if st.session_state['comic_story']:
                 st.markdown('</div>', unsafe_allow_html=True)
                 st.write("")
 
-            # 日本語訳トグル（アコーディオン）
             with st.expander("🌐 全文日本語訳を見る"):
                 st.markdown(f"**ナレーション:** {panel.narration_ja}")
                 st.markdown(f"**台詞:** {panel.dialogue_ja}")
 
-            # Visual Prompt（デバッグ・確認用）
             with st.expander("🎨 Visual Prompt の詳細"):
                 st.caption(panel.image_description_prompt)
 

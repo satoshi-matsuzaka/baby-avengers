@@ -218,11 +218,15 @@ if submit_button and user_input:
 
     # 2. Vertex AI で4コマ分の画像を生成
     comic = st.session_state['comic_story']
-    with st.spinner("2/2: Vertex AI がアメコミイラストを制作中..."):
+    with st.spinner("2/2: Vertex AI がアメコミイラストを制作中... (少し時間がかかります)"):
         for panel in comic.panels:
             image_bytes = generate_single_panel_image(panel.image_description_prompt)
             if image_bytes:
                 st.session_state['panel_images'][panel.panel_number] = image_bytes
+            
+            # 429レート制限を回避するための間隔確保（3秒待機）
+            import time
+            time.sleep(3)
 
 # 結果表示
 if st.session_state['comic_story']:
